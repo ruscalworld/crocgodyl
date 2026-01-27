@@ -109,8 +109,13 @@ type WebSocketAuth struct {
 	Token  string `json:"token"`
 }
 
-func (c *Client) GetServerWebSocket(identifier string) (*WebSocketAuth, error) {
-	req := c.newRequest("GET", fmt.Sprintf("/servers/%s/websocket", identifier), nil)
+func (c *Client) GetServerWebSocket(identifier string, query url.Values) (*WebSocketAuth, error) {
+	u := fmt.Sprintf("/servers/%s/websocket", identifier)
+	if query != nil {
+		u += "?" + query.Encode()
+	}
+
+	req := c.newRequest("GET", u, nil)
 	res, err := c.Http.Do(req)
 	if err != nil {
 		return nil, err
