@@ -2,15 +2,25 @@ package crocgodyl
 
 import (
 	"bytes"
+	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime/multipart"
+	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"time"
+	"unicode"
 )
 
 type Limits struct {
@@ -323,6 +333,17 @@ type File struct {
 	ModifiedAt *time.Time `json:"modified_at,omitempty"`
 }
 
+// ListedFile contains file metadata and its decoded mode.
+type ListedFile struct {
+	File
+	FileMode fs.FileMode
+}
+
+const (
+	maxFileListingBytes = 8 << 20
+	maxDownloadURLBytes = 64 << 10
+)
+
 func (c *Client) GetServerFiles(identifier, root string) ([]*File, error) {
 	req := c.newRequest("GET", fmt.Sprintf("/servers/%s/files/list?directory=%s", identifier, url.PathEscape(root)), nil)
 	res, err := c.Http.Do(req)
@@ -352,6 +373,232 @@ func (c *Client) GetServerFiles(identifier, root string) ([]*File, error) {
 	return files, nil
 }
 
+// ListServerFiles lists the entries in the specified server directory.
+// The directory is an unescaped path relative to the server root; "." denotes the root.
+// Unexpected HTTP statuses are reported as *FileResponseError.
+func (c *Client) ListServerFiles(ctx context.Context, identifier, directory string) ([]*ListedFile, error) {
+	if !validServerPath(directory) {
+		return nil, errors.New("invalid server directory path")
+	}
+	// Wings treats the path as virtual rather than a physical volume path.
+	// The trailing slash protects significant whitespace from Panel's trimmer.
+	directoryArg := "./"
+	if directory != "." {
+		directoryArg += directory + "/"
+	}
+	type attributes struct {
+		File
+		IsFile    *bool `json:"is_file"`
+		IsSymlink *bool `json:"is_symlink"`
+	}
+	var listing ObjectList[*attributes]
+	if err := c.readFileResponse(ctx, identifier, "list", url.Values{"directory": {directoryArg}}, maxFileListingBytes, &listing); err != nil {
+		return nil, err
+	}
+	if listing.Object != "list" || listing.Data == nil {
+		return nil, errors.New("invalid server directory listing")
+	}
+	files := make([]*ListedFile, 0, len(listing.Data))
+	for _, item := range listing.Data {
+		entry := item.Attributes
+		if item.Object != "file_object" || entry == nil || entry.IsFile == nil || entry.IsSymlink == nil ||
+			entry.Name == "." || strings.Contains(entry.Name, "/") || !validServerPath(entry.Name) {
+			return nil, errors.New("invalid server directory entry")
+		}
+		mode, ok := parseFileMode(entry.Mode)
+		if !ok {
+			return nil, errors.New("invalid server directory entry")
+		}
+		entry.File.IsFile = *entry.IsFile
+		entry.File.IsSymlink = *entry.IsSymlink
+		files = append(files, &ListedFile{File: entry.File, FileMode: mode})
+	}
+	return files, nil
+}
+
+// GetServerFileDownloadURL requests a signed URL for an unescaped path relative
+// to the server root without listing the directory or fetching the file.
+// Unexpected HTTP statuses are reported as *FileResponseError.
+func (c *Client) GetServerFileDownloadURL(ctx context.Context, identifier, file string) (string, error) {
+	if file == "." || !validServerPath(file) {
+		return "", errors.New("invalid server file path")
+	}
+	// Panel applies rawurldecode after query decoding and trimming.
+	query := url.Values{"file": {url.PathEscape("./" + file)}}
+	var signed Object[struct {
+		URL string `json:"url"`
+	}]
+	if err := c.readFileResponse(ctx, identifier, "download", query, maxDownloadURLBytes, &signed); err != nil {
+		return "", err
+	}
+	link := signed.Attributes.URL
+	target, err := url.Parse(link)
+	if signed.Object != "signed_url" || err != nil || !validFileHTTPURL(target) ||
+		target.Path != "/download/file" || strings.ContainsFunc(link, unicode.IsSpace) {
+		return "", errors.New("invalid signed server file URL")
+	}
+	params, err := url.ParseQuery(target.RawQuery)
+	if err != nil || params.Get("token") == "" {
+		return "", errors.New("invalid signed server file URL query")
+	}
+	return link, nil
+}
+
+func validServerPath(name string) bool {
+	return fs.ValidPath(name) && !strings.ContainsRune(name, '\x00')
+}
+
+func parseFileMode(raw string) (fs.FileMode, bool) {
+	const permissions = "rwxrwxrwx"
+	if len(raw) <= len(permissions) {
+		return 0, false
+	}
+	flags, bits := raw[:len(raw)-len(permissions)], raw[len(raw)-len(permissions):]
+	var mode fs.FileMode
+	// Wings uses fs.FileMode.String, whose flag order is fixed.
+	if flags != "-" {
+		const modeFlags = "dalTLDpSugct?"
+		flagBits := [...]fs.FileMode{
+			fs.ModeDir, fs.ModeAppend, fs.ModeExclusive, fs.ModeTemporary,
+			fs.ModeSymlink, fs.ModeDevice, fs.ModeNamedPipe, fs.ModeSocket,
+			fs.ModeSetuid, fs.ModeSetgid, fs.ModeCharDevice, fs.ModeSticky, fs.ModeIrregular,
+		}
+		next := 0
+		for i := range flags {
+			index := strings.IndexByte(modeFlags[next:], flags[i])
+			if index < 0 {
+				return 0, false
+			}
+			mode |= flagBits[next+index]
+			next += index + 1
+		}
+	}
+	for i := range bits {
+		switch bits[i] {
+		case '-':
+		case permissions[i]:
+			mode |= 1 << (len(permissions) - 1 - i)
+		default:
+			return 0, false
+		}
+	}
+	return mode, true
+}
+
+func validFileHTTPURL(target *url.URL) bool {
+	host := target.Hostname()
+	if (target.Scheme != "http" && target.Scheme != "https") || host == "" ||
+		target.User != nil || strings.HasSuffix(target.Host, ":") {
+		return false
+	}
+	if strings.HasPrefix(target.Host, "[") {
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() {
+			return false
+		}
+	} else if strings.ContainsAny(host, ":[]") {
+		return false
+	}
+	if port := target.Port(); port != "" {
+		_, err := strconv.ParseUint(port, 10, 16)
+		return err == nil
+	}
+	return true
+}
+
+func (c *Client) readFileResponse(ctx context.Context, identifier, operation string, query url.Values, limit int64, dst any) error {
+	base, err := url.Parse(c.PanelURL)
+	if err != nil || !validFileHTTPURL(base) || base.RawQuery != "" || base.ForceQuery || base.Fragment != "" {
+		return errors.New("invalid panel URL")
+	}
+	if identifier == "" || identifier == "." || identifier == ".." || strings.ContainsAny(identifier, "/\x00") {
+		return errors.New("invalid server identifier")
+	}
+	target := base.JoinPath(clientAPIPath, "servers", url.PathEscape(identifier), "files", operation)
+	target.RawQuery = query.Encode()
+	req, err := c.newRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil || c.Http == nil {
+		return errors.New("could not prepare server file request")
+	}
+
+	client := *c.Http
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	client.Transport = fileTransport{transport}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fileIOError(err, "server file request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return &FileResponseError{StatusCode: resp.StatusCode}
+	}
+
+	var body io.Reader = resp.Body
+	switch strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding"))) {
+	case "", "identity":
+	case "gzip":
+		// The default transport decompresses gzip, but a custom one may not.
+		decoded, err := gzip.NewReader(body)
+		if err != nil {
+			return fileIOError(err, "could not decode server file response")
+		}
+		defer decoded.Close()
+		body = decoded
+	default:
+		return errors.New("unsupported server file response encoding")
+	}
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return fileIOError(err, "could not read server file response")
+	}
+	if int64(len(data)) > limit {
+		return errors.New("server file response exceeds size limit")
+	}
+	if err := json.Unmarshal(data, dst); err != nil {
+		return errors.New("invalid server file response JSON")
+	}
+	return nil
+}
+
+type fileTransport struct {
+	http.RoundTripper
+}
+
+func (t fileTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(req)
+	if err != nil || resp == nil || resp.StatusCode < 300 || resp.StatusCode >= 400 || resp.Header.Get("Location") == "" {
+		return resp, err
+	}
+
+	// net/http parses Location before invoking CheckRedirect. Hiding it on a
+	// response copy leaves even a malformed redirect available as an HTTP status.
+	result := *resp
+	result.Header = resp.Header.Clone()
+	result.Header.Del("Location")
+	return &result, nil
+}
+
+func (t fileTransport) CancelRequest(req *http.Request) {
+	// Retain net/http's timeout fallback for transports with legacy cancellation.
+	if transport, ok := t.RoundTripper.(interface{ CancelRequest(*http.Request) }); ok {
+		transport.CancelRequest(req)
+	}
+}
+
+func fileIOError(err error, message string) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	default:
+		return errors.New(message)
+	}
+}
+
 func (c *Client) GetServerFileContents(identifier, file string) ([]byte, error) {
 	req := c.newRequest("GET", fmt.Sprintf("/servers/%s/files/contents?file=%s", identifier, url.PathEscape(file)), nil)
 	req.Header.Set("Accept", "application/json,text/plain")
@@ -364,11 +611,14 @@ func (c *Client) GetServerFileContents(identifier, file string) ([]byte, error) 
 	return validate(res)
 }
 
+// Downloader holds a signed URL and its local destination name.
 type Downloader struct {
 	client *Client
-	Name   string
-	Path   string
-	url    string
+	// Name is a single local filename, relative to the working directory.
+	Name string
+	// Path is the original, unescaped Panel path; it is not a local destination.
+	Path string
+	url  string
 }
 
 func (d *Downloader) Client() *Client {
@@ -379,79 +629,122 @@ func (d *Downloader) URL() string {
 	return d.url
 }
 
+// Execute downloads to Name without overwriting an existing entry.
+// If writing fails, the newly created destination may contain a partial file.
 func (d *Downloader) Execute() error {
-	info, err := os.Stat(d.Path)
-	if err == nil {
-		if !info.IsDir() {
-			return errors.New("refusing to overwrite existing file path")
-		}
+	name, err := localDownloadName(d.Name)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(".")
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if _, err := root.Lstat(name); err == nil {
+		return fs.ErrExist
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 
 	res, err := d.client.Http.Get(d.URL())
 	if err != nil {
-		return err
+		return fileIOError(err, "server file download failed")
+	}
+	defer res.Body.Close()
+
+	if res.StatusCode != http.StatusOK {
+		return &FileResponseError{StatusCode: res.StatusCode}
 	}
 
-	if res.StatusCode != 200 {
-		return fmt.Errorf("recieved an unexpected response: %s", res.Status)
-	}
-
-	file, err := os.OpenFile(d.Name, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
 	}
 
-	defer res.Body.Close()
-	io.Copy(file, res.Body)
-	return nil
+	_, copyErr := io.Copy(file, res.Body)
+	if copyErr != nil {
+		copyErr = fileIOError(copyErr, "could not write downloaded file")
+	}
+	return errors.Join(copyErr, file.Close())
 }
 
+func localDownloadName(name string) (string, error) {
+	if name == "." || strings.Contains(name, "/") {
+		return "", errors.New("invalid local download filename")
+	}
+	local, err := filepath.Localize(name)
+	if err != nil {
+		return "", errors.New("invalid local download filename")
+	}
+	if runtime.GOOS == "windows" && !validWindowsDownloadName(local) {
+		return "", errors.New("invalid local download filename")
+	}
+	return local, nil
+}
+
+func validWindowsDownloadName(name string) bool {
+	if strings.TrimRight(name, ". ") != name || strings.ContainsFunc(name, func(r rune) bool {
+		return r < ' ' || strings.ContainsRune(`<>"|?*`, r)
+	}) {
+		return false
+	}
+	// Localize's device check for names with extensions depends on the Windows version.
+	stem, _, hasExtension := strings.Cut(name, ".")
+	if !hasExtension {
+		return true
+	}
+	stem = strings.TrimRight(stem, " ")
+	if stem == "" {
+		return true
+	}
+	_, err := filepath.Localize(stem)
+	return err == nil
+}
+
+// DownloadServerFile prepares a downloader only for a uniquely matched regular
+// file in its parent directory and a basename valid on the local platform.
 func (c *Client) DownloadServerFile(identifier, file string) (*Downloader, error) {
-	files, err := c.GetServerFiles(identifier, "/")
+	relative := strings.TrimPrefix(file, "/")
+	if relative == "." || !validServerPath(relative) {
+		return nil, errors.New("invalid server file path")
+	}
+	name := path.Base(relative)
+	local, err := localDownloadName(name)
+	if err != nil {
+		return nil, err
+	}
+	ctx := context.Background()
+	files, err := c.ListServerFiles(ctx, identifier, path.Dir(relative))
 	if err != nil {
 		return nil, err
 	}
 
-	_, name := filepath.Split(file)
+	var match *ListedFile
 	for _, f := range files {
-		if f.Name == name {
-			if f.MimeType == "inode/directory" {
-				return nil, errors.New("cannot download a directory")
-			}
-
-			break
+		if f.Name != name {
+			continue
 		}
+		if match != nil {
+			return nil, errors.New("ambiguous server file name")
+		}
+		match = f
+	}
+	if match == nil || !match.IsFile || match.IsSymlink || !match.FileMode.IsRegular() || match.MimeType == "inode/directory" {
+		return nil, errors.New("no regular server file at the requested path")
 	}
 
-	req := c.newRequest("GET", fmt.Sprintf("/servers/%s/files/download?file=%s", identifier, url.PathEscape(file)), nil)
-	res, err := c.Http.Do(req)
+	link, err := c.GetServerFileDownloadURL(ctx, identifier, relative)
 	if err != nil {
 		return nil, err
 	}
 
-	buf, err := validate(res)
-	if err != nil {
-		return nil, err
-	}
-
-	var model struct {
-		Attributes struct {
-			URL string `json:"url"`
-		} `json:"attributes"`
-	}
-	if err = json.Unmarshal(buf, &model); err != nil {
-		return nil, err
-	}
-
-	path, _ := url.PathUnescape(file)
-	dl := &Downloader{
+	return &Downloader{
 		client: c,
-		Name:   name,
-		Path:   path,
-		url:    model.Attributes.URL,
-	}
-
-	return dl, nil
+		Name:   local,
+		Path:   file,
+		url:    link,
+	}, nil
 }
 
 type RenameDescriptor struct {

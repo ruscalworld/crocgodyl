@@ -1,6 +1,7 @@
 package crocgodyl
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 )
 
 const Version = "1.0.0"
+
+const clientAPIPath = "/api/client"
 
 type Application struct {
 	PanelURL string
@@ -70,14 +73,21 @@ func NewClient(url, key string) (*Client, error) {
 }
 
 func (c *Client) newRequest(method, path string, body io.Reader) *http.Request {
-	req, _ := http.NewRequest(method, fmt.Sprintf("%s/api/client%s", c.PanelURL, path), body)
+	req, _ := c.newRequestWithContext(context.Background(), method, c.PanelURL+clientAPIPath+path, body)
+	return req
+}
 
+func (c *Client) newRequestWithContext(ctx context.Context, method, target string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, target, body)
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("User-Agent", "Crocgodyl v"+Version)
 	req.Header.Set("Authorization", "Bearer "+c.ApiKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	return req
+	return req, nil
 }
 
 func validate(res *http.Response) ([]byte, error) {

@@ -29,3 +29,13 @@ func (e *ApiError) Error() string {
 
 	return fmt.Sprintf("API returned %d errors:\n%s", len(e.Errors), sb.String())
 }
+
+// FileResponseError reports an unexpected HTTP status from a server file request.
+type FileResponseError struct {
+	StatusCode int
+}
+
+// Error describes the unexpected HTTP status without including response data.
+func (e *FileResponseError) Error() string {
+	return fmt.Sprintf("server file request returned HTTP status %d", e.StatusCode)
+}
