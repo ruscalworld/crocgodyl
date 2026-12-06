@@ -803,7 +803,7 @@ func (c *Client) WriteServerFileBytes(identifier, name, header string, content [
 	body := bytes.Buffer{}
 	body.Write(content)
 
-	req := c.newRequest("POST", fmt.Sprintf("/servers/%s/files/write?file=%s", identifier, url.PathEscape(name)), &body)
+	req := c.newRequest("POST", fmt.Sprintf("/servers/%s/files/write?file=%s", identifier, url.QueryEscape(name)), &body)
 	req.Header.Set("Content-Type", header)
 	res, err := c.Http.Do(req)
 	if err != nil {
