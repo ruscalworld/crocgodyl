@@ -347,7 +347,7 @@ const (
 )
 
 func (c *Client) GetServerFiles(identifier, root string) ([]*File, error) {
-	req := c.newRequest("GET", fmt.Sprintf("/servers/%s/files/list?directory=%s", identifier, url.PathEscape(root)), nil)
+	req := c.newRequest("GET", fmt.Sprintf("/servers/%s/files/list?directory=%s", identifier, url.QueryEscape(root)), nil)
 	res, err := c.Http.Do(req)
 	if err != nil {
 		return nil, err
