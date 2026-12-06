@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 type Limits struct {
@@ -340,8 +341,9 @@ type ListedFile struct {
 }
 
 const (
-	maxFileListingBytes = 8 << 20
-	maxDownloadURLBytes = 64 << 10
+	maxFileListingBytes    = 8 << 20
+	maxDownloadURLBytes    = 64 << 10
+	maxCompressResultBytes = 64 << 10
 )
 
 func (c *Client) GetServerFiles(identifier, root string) ([]*File, error) {
@@ -507,18 +509,33 @@ func validFileHTTPURL(target *url.URL) bool {
 }
 
 func (c *Client) readFileResponse(ctx context.Context, identifier, operation string, query url.Values, limit int64, dst any) error {
+	data, err := c.readFileResponseBody(ctx, http.MethodGet, identifier, operation, query, nil, limit)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, dst); err != nil {
+		return errors.New("invalid server file response JSON")
+	}
+	return nil
+}
+
+func (c *Client) readFileResponseBody(ctx context.Context, method, identifier, operation string, query url.Values, requestBody io.Reader, limit int64) ([]byte, error) {
 	base, err := url.Parse(c.PanelURL)
 	if err != nil || !validFileHTTPURL(base) || base.RawQuery != "" || base.ForceQuery || base.Fragment != "" {
-		return errors.New("invalid panel URL")
+		return nil, errors.New("invalid panel URL")
 	}
 	if identifier == "" || identifier == "." || identifier == ".." || strings.ContainsAny(identifier, "/\x00") {
-		return errors.New("invalid server identifier")
+		return nil, errors.New("invalid server identifier")
 	}
 	target := base.JoinPath(clientAPIPath, "servers", url.PathEscape(identifier), "files", operation)
 	target.RawQuery = query.Encode()
-	req, err := c.newRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	req, err := c.newRequestWithContext(ctx, method, target.String(), requestBody)
 	if err != nil || c.Http == nil {
-		return errors.New("could not prepare server file request")
+		return nil, errors.New("could not prepare server file request")
+	}
+	if method == http.MethodPost {
+		// A file mutation must not supply a replayable request body.
+		req.GetBody = nil
 	}
 
 	client := *c.Http
@@ -529,11 +546,11 @@ func (c *Client) readFileResponse(ctx context.Context, identifier, operation str
 	client.Transport = fileTransport{transport}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fileIOError(err, "server file request failed")
+		return nil, fileIOError(err, "server file request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return &FileResponseError{StatusCode: resp.StatusCode}
+		return nil, &FileResponseError{StatusCode: resp.StatusCode}
 	}
 
 	var body io.Reader = resp.Body
@@ -543,24 +560,21 @@ func (c *Client) readFileResponse(ctx context.Context, identifier, operation str
 		// The default transport decompresses gzip, but a custom one may not.
 		decoded, err := gzip.NewReader(body)
 		if err != nil {
-			return fileIOError(err, "could not decode server file response")
+			return nil, fileIOError(err, "could not decode server file response")
 		}
 		defer decoded.Close()
 		body = decoded
 	default:
-		return errors.New("unsupported server file response encoding")
+		return nil, errors.New("unsupported server file response encoding")
 	}
 	data, err := io.ReadAll(io.LimitReader(body, limit+1))
 	if err != nil {
-		return fileIOError(err, "could not read server file response")
+		return nil, fileIOError(err, "could not read server file response")
 	}
 	if int64(len(data)) > limit {
-		return errors.New("server file response exceeds size limit")
+		return nil, errors.New("server file response exceeds size limit")
 	}
-	if err := json.Unmarshal(data, dst); err != nil {
-		return errors.New("invalid server file response JSON")
-	}
-	return nil
+	return data, nil
 }
 
 type fileTransport struct {
@@ -822,6 +836,38 @@ func (c *Client) CompressServerFiles(identifier string, files CompressDescriptor
 
 	_, err = validate(res)
 	return err
+}
+
+// CompressServerFilesWithResult sends the selection as supplied and returns
+// metadata for the resulting regular archive file. It requires HTTP 200,
+// limits the decoded response to 64 KiB, and reports other statuses as
+// *FileResponseError without following redirects.
+func (c *Client) CompressServerFilesWithResult(ctx context.Context, identifier string, files CompressDescriptor) (*File, error) {
+	payload, err := json.Marshal(files)
+	if err != nil {
+		return nil, errors.New("could not encode server file compression selection")
+	}
+	data, err := c.readFileResponseBody(ctx, http.MethodPost, identifier, "compress", nil, bytes.NewReader(payload), maxCompressResultBytes)
+	if err != nil {
+		return nil, err
+	}
+	type attributes struct {
+		File
+		IsFile    *bool `json:"is_file"`
+		IsSymlink *bool `json:"is_symlink"`
+	}
+	var result Object[*attributes]
+	if !utf8.Valid(data) || json.Unmarshal(data, &result) != nil || result.Object != "file_object" || result.Attributes == nil {
+		return nil, errors.New("invalid server file compression result")
+	}
+	entry := result.Attributes
+	if entry.IsFile == nil || !*entry.IsFile || entry.IsSymlink == nil || *entry.IsSymlink ||
+		entry.Name == "." || strings.Contains(entry.Name, "/") || !validServerPath(entry.Name) {
+		return nil, errors.New("invalid server file compression attributes")
+	}
+	entry.File.IsFile = *entry.IsFile
+	entry.File.IsSymlink = *entry.IsSymlink
+	return &entry.File, nil
 }
 
 type DecompressDescriptor struct {
