@@ -29,6 +29,8 @@ type AppServer struct {
 		Image          string                 `json:"image"`
 		Installed      int                    `json:"installed"`
 		Environment    map[string]interface{} `json:"environment"`
+		// SkipScripts is nil if Panel is too old to report the flag.
+		SkipScripts *bool `json:"skip_scripts,omitempty"`
 	} `json:"container"`
 	CreatedAt *time.Time `json:"created_at"`
 	UpdatedAt *time.Time `json:"updated_at,omitempty"`
@@ -54,12 +56,15 @@ func (s *AppServer) DetailsDescriptor() *ServerDetailsDescriptor {
 	}
 }
 
+// StartupDescriptor returns the current startup settings of the server.
+// SkipScripts is false if Panel did not report the flag.
 func (s *AppServer) StartupDescriptor() *ServerStartupDescriptor {
 	return &ServerStartupDescriptor{
 		Startup:     s.Container.StartupCommand,
 		Environment: s.Container.Environment,
 		Egg:         s.Egg,
 		Image:       s.Container.Image,
+		SkipScripts: s.Container.SkipScripts != nil && *s.Container.SkipScripts,
 	}
 }
 

@@ -1,6 +1,7 @@
 package crocgodyl
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -16,12 +17,9 @@ type Egg struct {
 	DockerImage  string            `json:"docker_image"`
 	DockerImages map[string]string `json:"docker_images"`
 	Config       struct {
-		Files   map[string]any `json:"files"`
-		Startup struct {
-			Done            string   `json:"done"`
-			UserInteraction []string `json:"userInteraction"`
-		} `json:"startup"`
-		Stop string `json:"stop"`
+		Files   map[string]any   `json:"files"`
+		Startup EggStartupConfig `json:"startup"`
+		Stop    string           `json:"stop"`
 	} `json:"config"`
 	Startup string `json:"startup"`
 	Script  struct {
@@ -32,6 +30,43 @@ type Egg struct {
 	} `json:"script"`
 	CreatedAt *time.Time `json:"created_at"`
 	UpdatedAt *time.Time `json:"updated_at,omitempty"`
+}
+
+// EggStartupConfig describes how Wings detects that a server has started.
+type EggStartupConfig struct {
+	// Done lists the output lines that mark the server as started.
+	// Panel stores either a single string or an array, both are decoded into the list.
+	Done            []string `json:"done"`
+	UserInteraction []string `json:"userInteraction"`
+}
+
+// UnmarshalJSON accepts every form of the config that Panel returns.
+func (c *EggStartupConfig) UnmarshalJSON(data []byte) error {
+	*c = EggStartupConfig{}
+
+	// PHP encodes an empty config as an array.
+	var empty []struct{}
+	if err := json.Unmarshal(data, &empty); err == nil && len(empty) == 0 {
+		return nil
+	}
+
+	var raw struct {
+		Done            json.RawMessage `json:"done"`
+		UserInteraction []string        `json:"userInteraction"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	c.UserInteraction = raw.UserInteraction
+
+	if bytes.HasPrefix(raw.Done, []byte(`"`)) {
+		c.Done = make([]string, 1)
+		return json.Unmarshal(raw.Done, &c.Done[0])
+	}
+	if len(raw.Done) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw.Done, &c.Done)
 }
 
 func (a *Application) GetEggs(nest int) ([]*Egg, error) {
